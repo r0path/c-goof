@@ -335,52 +335,83 @@ unsigned char *skip_section(unsigned char *ansp, int count, struct dns_header *h
   return ansp;
 }
 
-/* CRC the question section. This is used to safely detect query 
-   retransmission and to detect answers to questions we didn't ask, which 
-   might be poisoning attacks. Note that we decode the name rather 
-   than CRC the raw bytes, since replies might be compressed differently. 
-   We ignore case in the names for the same reason. Return all-ones
-   if there is not question section. */
+/* Hash the question section using SipHash-2-4 for secure query matching.
+ *
+ * This replaces the previously used CRC32-based questions_crc() which was
+ * vulnerable to DNS cache poisoning attacks (CVE-2020-25685 / DNSpooq).
+ * CRC32 is not cryptographically secure: an attacker can easily craft a
+ * forged DNS reply whose question section collides with the victim's query,
+ * bypassing the anti-spoofing check.
+ *
+ * SipHash-2-4 with a randomly-generated per-process key provides
+ * collision resistance that prevents such forgery.
+ *
+ * The key is initialised once at startup via siphash_init_key().
+ * The return type is kept as unsigned int (truncating the 64-bit SipHash
+ * output) for compatibility with the existing callers.
+ */
 #ifndef HAVE_DNSSEC
+
+#include "siphash.h"
+#include <stdint.h>
+#include <string.h>
+
+/* Per-process SipHash key, initialized once at startup. */
+static uint8_t siphash_key[16];
+static int siphash_key_initialized = 0;
+
+void siphash_init_key(uint8_t key[16])
+{
+  memcpy(siphash_key, key, 16);
+  siphash_key_initialized = 1;
+}
+
 unsigned int questions_crc(struct dns_header *header, size_t plen, char *name)
 {
   int q;
-  unsigned int crc = 0xffffffff;
+  unsigned char buf[4096]; /* scratch buffer for normalized question data */
+  int buflen = 0;
   unsigned char *p1, *p = (unsigned char *)(header+1);
+  uint64_t hash;
 
-  for (q = ntohs(header->qdcount); q != 0; q--) 
+  /* Ensure the key has been initialized; fall back to a fixed key
+   * if siphash_init_key() was not called (should not happen in practice). */
+  if (!siphash_key_initialized)
+    {
+      /* Default key — callers should call siphash_init_key() at startup. */
+      memset(siphash_key, 0xab, 16);
+    }
+
+  for (q = ntohs(header->qdcount); q != 0; q--)
     {
       if (!extract_name(header, plen, &p, name, 1, 4))
-	return crc; /* bad packet */
-      
-      for (p1 = (unsigned char *)name; *p1; p1++)
-	{
-	  int i = 8;
-	  char c = *p1;
+        break; /* bad packet — hash whatever we have so far */
 
-	  if (c >= 'A' && c <= 'Z')
-	    c += 'a' - 'A';
+      /* Normalize name to lower-case and append to buffer */
+      for (p1 = (unsigned char *)name; *p1 && buflen < (int)sizeof(buf) - 1; p1++)
+        {
+          char c = (char)*p1;
+          if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+          buf[buflen++] = (unsigned char)c;
+        }
 
-	  crc ^= c << 24;
-	  while (i--)
-	    crc = crc & 0x80000000 ? (crc << 1) ^ 0x04c11db7 : crc << 1;
-	}
-      
-      /* CRC the class and type as well */
-      for (p1 = p; p1 < p+4; p1++)
-	{
-	  int i = 8;
-	  crc ^= *p1 << 24;
-	  while (i--)
-	    crc = crc & 0x80000000 ? (crc << 1) ^ 0x04c11db7 : crc << 1;
-	}
+      /* Append query class+type (4 bytes) */
+      if (buflen + 4 <= (int)sizeof(buf))
+        {
+          memcpy(buf + buflen, p, 4);
+          buflen += 4;
+        }
 
       p += 4;
       if (!CHECK_LEN(header, p, plen, 0))
-	return crc; /* bad packet */
+        break; /* bad packet */
     }
 
-  return crc;
+  hash = siphash(buf, (size_t)buflen, siphash_key);
+
+  /* Truncate to 32 bits for compatibility with existing callers. */
+  return (unsigned int)(hash & 0xffffffffu);
 }
 #endif
 

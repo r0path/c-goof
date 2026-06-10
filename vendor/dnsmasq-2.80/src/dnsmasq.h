@@ -1207,6 +1207,13 @@ int check_for_bogus_wildcard(struct dns_header *header, size_t qlen, char *name,
 int check_for_ignored_address(struct dns_header *header, size_t qlen, struct bogus_addr *baddr);
 int check_for_local_domain(char *name, time_t now);
 unsigned int questions_crc(struct dns_header *header, size_t plen, char *name);
+/* Initialize the SipHash key used by questions_crc() for secure query matching.
+ * Must be called with 16 bytes of random data before any DNS queries are processed.
+ * Replaces insecure CRC32 to address CVE-2020-25685 (DNSpooq). */
+#ifndef HAVE_DNSSEC
+#include <stdint.h>
+void siphash_init_key(uint8_t key[16]);
+#endif
 size_t resize_packet(struct dns_header *header, size_t plen, 
 		  unsigned char *pheader, size_t hlen);
 int add_resource_record(struct dns_header *header, char *limit, int *truncp,
