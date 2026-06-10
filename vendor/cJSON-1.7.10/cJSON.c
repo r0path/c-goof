@@ -2673,7 +2673,13 @@ CJSON_PUBLIC(void) cJSON_Minify(char *json)
             {
                 json++;
             }
-            json += 2;
+            /* Only advance past closing '*/' if it was actually found.
+             * If the loop exited because *json == '\0' (unterminated comment),
+             * advancing by 2 would read past the null terminator causing OOB. */
+            if (*json)
+            {
+                json += 2;
+            }
         }
         else if (*json == '\"')
         {
